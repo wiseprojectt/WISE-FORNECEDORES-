@@ -1,16 +1,18 @@
 // Wise — Relatórios: comprovantes por fornecedor, com controle de "reportado / não reportado" e histórico.
 // Acrescenta uma seção DENTRO da aba Relatórios existente (PG.rel). Não cria aba nem item de menu e não altera
 // os demais relatórios, saldos, pagamentos, NFs nem o cadastro de fornecedores.
-// Usa os comprovantes que já existem (supplier_payments). Requer o SQL "relatorio_comprovantes.sql".
+// Usa os comprovantes que já existem (supplier_payments, somente leitura), o histórico em pix_reports e o vínculo
+// comprovante->relatório em pix_report_items (é isso que marca "reportado"). Nada em supplier_payments é alterado.
 let cpSel='',cpTab='gerar',CPP=[],CPR=[];
 const _relBase=PG.rel;
 PG.rel=async()=>{const h=await _relBase();if(!me.adm)return h;let s='';try{s=await cpSec()}catch(x){s='<div class="wa np" style="margin-top:20px">Relatório de comprovantes indisponível: '+e(er(x))+'</div>'}return h+s};
+async function cpAll(table,cols,fl){let out=[],f=0;for(;;){const{data,error}=await fl(db.from(table).select(cols).range(f,f+999));if(error)throw error;out=out.concat(data||[]);if(!data||data.length<1000)break;f+=1000}return out}
 const cpSup=(v)=>`<select id="cpS" onchange="cpSel=this.value;go('rel')"><option value="">Selecione o fornecedor</option>${Object.entries(SUP).map(([i,n])=>`<option value="${i}" ${v==i?'selected':''}>${e(n)}</option>`).join('')}</select>`;
 async function cpSec(){const T=[['gerar','Gerar relatório'],['hist','Histórico de relatórios']];
  return `<div class="np" style="margin-top:28px;border-top:1px solid var(--l);padding-top:18px"><h2>Relatório de comprovantes PIX por fornecedor</h2><p class="m">Mostra só os comprovantes aprovados que ainda não foram incluídos em um relatório confirmado.</p><div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 12px">${T.map(t=>`<button class="btn sm ${cpTab==t[0]?'':'s'}" onclick="cpTab='${t[0]}';go('rel')">${t[1]}</button>`).join('')}</div>${cpTab=='hist'?await cpHist():await cpGerar()}</div>`}
 async function cpGerar(){let body='';
- if(cpSel){const[a,b]=await Promise.all([db.from('supplier_payments').select('id,valor,data_pagamento,pagador_nome,observacao_funcionario,created_at').eq('supplier_id',cpSel).eq('status','aprovado').is('report_id',null).order('data_pagamento').order('created_at'),db.from('supplier_payments').select('id',{count:'exact',head:true}).eq('supplier_id',cpSel).eq('status','aprovado').not('report_id','is',null)]);
-  if(a.error)throw a.error;CPP=a.data||[];const jaRep=b.count||0;
+ if(cpSel){const[pays,its]=await Promise.all([cpAll('supplier_payments','id,valor,data_pagamento,pagador_nome,observacao_funcionario,created_at',q=>q.eq('supplier_id',cpSel).eq('status','aprovado').order('data_pagamento').order('created_at').order('id')),cpAll('pix_report_items','payment_id',q=>q.eq('supplier_id',cpSel).order('payment_id'))]);
+  const rep=new Set(its.map(x=>x.payment_id));CPP=pays.filter(x=>!rep.has(x.id));const jaRep=pays.length-CPP.length;
   body=CPP.length?`<div class="card sc"><b>Comprovantes novos — ${e(SUP[cpSel])}</b><table><tr><th></th><th>Nome do pagador</th><th>Data real do pagamento</th><th class="n">Valor</th><th>Descrição / observação</th></tr>${CPP.map(x=>`<tr><td><input type="checkbox" id="cpk${x.id}" checked onchange="cpTot()"></td><td>${e(x.pagador_nome)}</td><td>${D(x.data_pagamento)}</td><td class="n">${R(x.valor)}</td><td>${e(x.observacao_funcionario)}</td></tr>`).join('')}</table><p id="cpTot"></p><p class="m">${jaRep?jaRep+' comprovante(s) deste fornecedor já foram reportados e não aparecem aqui. ':''}Os comprovantes só passam para "Reportado" depois de confirmar a emissão. A prévia não altera nada.</p><button class="btn s" onclick="cpPrev()">Baixar prévia (PDF)</button> <button class="btn" onclick="cpEmitir()">Confirmar emissão</button></div>`:`<div class="card m">Nenhum comprovante novo para este fornecedor.${jaRep?' ('+jaRep+' já reportado(s).)':''}</div>`}
  setTimeout(cpTot,0);
  return `<div class="card"><label>Fornecedor</label>${cpSup(cpSel)}</div>${body}`}
@@ -24,9 +26,9 @@ function cpPrev(){const s=cpSelecionados();if(!s.length)return toast('Selecione 
 async function cpEmitir(){const s=cpSelecionados();if(!s.length)return toast('Selecione ao menos um comprovante.',1);
  if(!confirm(`Emitir o relatório com ${s.length} comprovante(s) de ${SUP[cpSel]}? Eles passarão para "Reportado" e não aparecerão em novos relatórios.`))return;const w=open('','_blank');
  const{data,error}=await db.rpc('emitir_relatorio_comprovantes',{p_supplier:cpSel,p_ids:s.map(x=>x.id)});if(error){if(w)w.close();return toast(er(error),1)}
- const{data:r}=await db.from('payment_reports').select('*').eq('id',data).single();toast('Relatório emitido. Os comprovantes agora estão como reportados.');
+ const{data:r}=await db.from('pix_reports').select('*').eq('id',data).single();toast('Relatório emitido. Os comprovantes agora estão como reportados.');
  cpPrint({fornecedor:SUP[r.supplier_id],itens:r.itens,total:r.total,qtd:r.quantidade,numero:r.numero},w);cpTab='hist';go('rel')}
-async function cpHist(){const{data,error}=await db.from('payment_reports').select('*').order('numero',{ascending:false}).limit(200);if(error)throw error;CPR=data||[];
+async function cpHist(){const{data,error}=await db.from('pix_reports').select('*').order('numero',{ascending:false}).limit(200);if(error)throw error;CPR=data||[];
  return `<div class="card sc"><b>Relatórios emitidos</b><table><tr><th>Nº</th><th>Fornecedor</th><th>Emitido em</th><th>Qtd.</th><th class="n">Valor total</th><th>Emitido por</th><th></th></tr>${CPR.map(r=>`<tr><td>${r.numero}</td><td>${e(SUP[r.supplier_id])}</td><td>${DT(r.emitido_em)}</td><td>${r.quantidade}</td><td class="n">${R(r.total)}</td><td>${e(PROF[r.emitido_por]||'')}</td><td><button class="btn sm s" onclick="cpAbrir('${r.id}')">Ver comprovantes</button> <button class="btn sm" onclick="cpBaixar('${r.id}')">Baixar PDF</button></td></tr>`).join('')||'<tr><td colspan=7 class="m">Nenhum relatório emitido.</td></tr>'}</table></div>`}
 const cpRep=id=>{const r=CPR.find(x=>x.id==id);return{fornecedor:SUP[r.supplier_id],itens:r.itens,total:r.total,qtd:r.quantidade,numero:r.numero}};
 function cpBaixar(id){cpPrint(cpRep(id))}
